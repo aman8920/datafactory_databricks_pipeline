@@ -1,0 +1,484 @@
+			FINAL PIPELINE 
+
+
+# ===============================================================
+# UAT-ONLY CI/CD Pipeline for Azure Data Factory + Databricks
+# Triggered ONLY when UAT branch changes
+# ===============================================================
+
+trigger:
+  branches:
+    include:
+      - uat
+  paths:
+    include:
+      - AzureDataFactory/*
+      - Databricks/*
+      - cicd/*
+
+pool:
+  vmImage: 'ubuntu-latest'
+
+variables:
+  - group: vg-uat   # contains FACTORY_NAME, RESOURCE_GROUP, subscription-id, CLIENT_ID, CLIENT_SECRET, etc.
+  - name: LOCATION
+    value: 'East US'
+
+
+# ===============================================================
+# 1️ BUILD STAGE — Validate + Export ARM from UAT branch
+# ===============================================================
+
+stages:
+- stage: BUILD
+  displayName: "Generate ARM Templates from UAT Branch"
+  jobs:
+  - job: BUILD_ARM
+    displayName: "Validate & Export ARM Templates"
+    steps:
+
+    # Pull repo
+    - checkout: self
+      fetchDepth: 0
+
+    # Install Node.js
+    - task: NodeTool@0
+      inputs:
+        versionSpec: '18.x'
+      displayName: "Install Node.js"
+
+    # Install ADF npm utilities from package.json
+    - task: Npm@1
+      inputs:
+        command: 'install'
+        workingDir: '$(Build.SourcesDirectory)/AzureDataFactory'
+      displayName: "Install ADF npm dependencies"
+
+    - bash: |
+        echo "ADF FOLDER CONTENT CHECK"
+        echo "-------------------------"
+        ls -R $(Build.SourcesDirectory)/AzureDataFactory
+      displayName: "DEBUG: List AzureDataFactory Folder Structure"
+
+    # ADF VALIDATION
+    - task: Npm@1
+      inputs:
+        command: 'custom'
+        workingDir: '$(Build.SourcesDirectory)/AzureDataFactory'
+        customCommand: >
+          run build validate $(Build.SourcesDirectory)/AzureDataFactory
+          /subscriptions/$(subscription-id)/resourceGroups/$(RESOURCE_GROUP_DEV)/providers/Microsoft.DataFactory/factories/$(FACTORY_NAME_DEV)
+      displayName: "Validate ADF Resources"
+    
+    - bash: |
+        echo "ADF FOLDER CONTENT CHECK"
+        echo "-------------------------"
+        ls -R $(Build.SourcesDirectory)/AzureDataFactory
+      displayName: "DEBUG: List AzureDataFactory Folder Structure"
+
+    # EXPORT ARM TEMPLATES (replaces Publish)
+    - task: Npm@1
+      inputs:
+        command: 'custom'
+        workingDir: '$(Build.SourcesDirectory)/AzureDataFactory'
+        customCommand: >
+          run build export $(Build.SourcesDirectory)/AzureDataFactory
+          /subscriptions/$(subscription-id)/resourceGroups/$(RESOURCE_GROUP_DEV)/providers/Microsoft.DataFactory/factories/$(FACTORY_NAME_DEV)
+          ArmTemplate
+      displayName: "Export ARM Templates"
+
+
+    - bash: |
+        echo "ADF FOLDER CONTENT CHECK"
+        echo "-------------------------"
+        ls -R $(Build.SourcesDirectory)/AzureDataFactory
+      displayName: "DEBUG: List AzureDataFactory Folder Structure"
+
+    # -------------------------------------------------------------
+    #  Merge parameters using your scripts/merge_params.py
+    # -------------------------------------------------------------
+    - bash: |
+        echo "Merging UAT parameter values…"
+
+        python3 cicd/scripts/merge_params.py \
+            --values cicd/config/qa_values.json \
+            --params AzureDataFactory/ArmTemplate/ARMTemplateParametersForFactory.json
+
+        # Save merged file as new file
+        mv AzureDataFactory/ArmTemplate/ARMTemplateParametersForFactory.json \
+           AzureDataFactory/ArmTemplate/arm_template_parameters_merged.json
+
+        echo "Merged parameters:"
+        ls -l AzureDataFactory/ArmTemplate/
+      displayName: "Merge UAT Values into ARM Parameters"
+
+    # Publish ARM artifacts
+    - task: PublishPipelineArtifact@1
+      inputs:
+        targetPath: 'AzureDataFactory/ArmTemplate'
+        artifact: 'uat-arm'
+      displayName: "Publish ARM Templates"
+
+
+# ===============================================================
+# 2️ DEPLOY STAGE — Deploy ARM + Databricks to UAT
+# ===============================================================
+
+- stage: DEPLOY
+  displayName: "Deploy to UAT Environment"
+  dependsOn: BUILD
+  jobs:
+
+
+#   # -------------------------------------
+#   # ADF DEPLOYMENT TO UAT
+#   # -------------------------------------
+  - deployment: DEPLOY_ADF_UAT
+    displayName: "Deploy ARM to ADF-UAT"
+    environment: "adf-uat"
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+
+          - download: current
+            artifact: uat-arm
+            displayName: "Download ARM Templates"
+
+          - bash: |
+              echo "Listing downloaded ARM artifact..."
+              echo "----------------------------------"
+              ls -R $(Pipeline.Workspace)/uat-arm/
+            displayName: "DEBUG: List uat-arm artifact contents"
+
+
+
+          - bash: |
+              echo "Updating IR names inside ARM template for QA deployment..."
+              ARTIFACT_DIR="$(Pipeline.Workspace)/uat-arm"
+              echo "Using artifact folder: $ARTIFACT_DIR"
+              cd $ARTIFACT_DIR
+              # Old IR Names
+              DEV_IR="nldev01"
+              PR_IR="NLPR01"
+              # New QA IR Name
+              QA_IR="NLQR01"
+
+              echo "Applying replacements to main template..."
+
+              # Replace Dev IR → QA IR
+              sed -i "s|$DEV_IR|$QA_IR|gi" ARMTemplateForFactory.json
+
+              # Replace referenceName fields
+              sed -i "s/\"referenceName\": *\"$DEV_IR\"/\"referenceName\": \"$QA_IR\"/gi" ARMTemplateForFactory.json
+
+              # Replace PR IR → QA IR
+              # sed -i "s|$PR_IR|$QA_IR|gi" ARMTemplateForFactory.json
+
+              echo "Applying replacements to linked templates..."
+
+              # for f in linkedTemplates/*.json; do
+              #   sed -i "s|$DEV_IR|$QA_IR|gi" "$f"
+              #   sed -i "s|$PR_IR|$QA_IR|gi" "$f"
+              #   sed -i "s/\"referenceName\": *\"$DEV_IR\"/\"referenceName\": \"$QA_IR\"/gi" "$f"
+              # done
+
+              echo "==========================================="
+              echo "Updated ARMTemplateForFactory.json"
+              echo "==========================================="
+              cat ARMTemplateForFactory.json
+              echo "==========================================="
+              echo "checking the arm_template_parameters_merged.json"
+              echo "==========================================="
+              cat arm_template_parameters_merged.json
+
+              echo "Verification:"
+              grep -R "$QA_IR" -n $ARTIFACT_DIR | head -20 || true
+            displayName: "Replace Integration Runtime for QA"
+
+
+          - task: AzurePowerShell@5
+            displayName: "Stop only active triggers in UAT"
+            inputs:
+              azureSubscription: 'serviceconnection name '
+              ScriptType: InlineScript
+              azurePowerShellVersion: 'LatestVersion'
+              Inline: |
+                $rg = "$(RESOURCE_GROUP)"
+                $factory = "$(FACTORY_NAME)"
+
+                # Get all triggers
+                $triggers = Get-AzDataFactoryV2Trigger -ResourceGroupName $rg -DataFactoryName $factory
+
+                # Select only active/running triggers
+                $active = $triggers | Where-Object { $_.properties.RuntimeState -eq "Started" }
+
+                Write-Host "Active triggers:"
+                $active.Name
+
+                # Store names for starting later
+                $file = "$(Pipeline.Workspace)/activeTriggers.txt"
+                $active.Name | Out-File $file -Force
+
+                Write-Host "Saved active triggers in: $file"
+
+                # Stop active triggers
+                foreach ($t in $active) {
+                    Write-Host "Stopping trigger: $($t.Name)"
+                    Stop-AzDataFactoryV2Trigger -Name $t.Name -ResourceGroupName $rg -DataFactoryName $factory -Force
+                }
+
+
+
+          # Deploy to UAT ADF Resource Group
+          - task: AzureResourceManagerTemplateDeployment@3
+            displayName: "Deploy ARM Template to UAT"
+            inputs:
+              deploymentScope: 'Resource Group'
+              azureResourceManagerConnection: 'service connection name'
+              subscriptionId: '$(subscription-id)'
+              action: 'Create Or Update Resource Group'
+              resourceGroupName: '$(RESOURCE_GROUP)'
+              location: '$(LOCATION)'
+              templateLocation: 'Linked artifact'
+              csmFile: '$(Pipeline.Workspace)/uat-arm/ARMTemplateForFactory.json'
+              csmParametersFile: '$(Pipeline.Workspace)/uat-arm/arm_template_parameters_merged.json'
+              deploymentMode: Incremental
+
+
+          - task: AzurePowerShell@5
+            displayName: "Start previously active triggers in UAT"
+            condition: always()
+            inputs:
+              azureSubscription: 'serviceconnection name'
+              ScriptType: InlineScript
+              azurePowerShellVersion: 'LatestVersion'
+              Inline: |
+                $rg = "$(RESOURCE_GROUP)"
+                $factory = "$(FACTORY_NAME)"
+                $file = "$(Pipeline.Workspace)/activeTriggers.txt"
+
+                if (Test-Path $file) {
+                    $triggersToStart = Get-Content $file
+                    Write-Host "Starting these triggers:"
+                    $triggersToStart
+
+                    foreach ($name in $triggersToStart) {
+                        Write-Host "Starting trigger $name ..."
+                        Start-AzDataFactoryV2Trigger -Name $name -ResourceGroupName $rg -DataFactoryName $factory -Force
+                    }
+                }
+                else {
+                    Write-Warning "No activeTriggers.txt found — no triggers will be started."
+                }
+
+
+
+
+  # -------------------------------------
+  # DATABRICKS DEPLOYMENT TO UAT
+  # -------------------------------------
+  - job: DEPLOY_DATABRICKS_UAT
+    displayName: "Deploy Databricks Notebooks to UAT"
+    dependsOn: DEPLOY_ADF_UAT
+    pool:
+      vmImage: ubuntu-latest
+    steps:
+
+    - bash: |
+        curl -fsSL https://raw.githubusercontent.com/databricks/setup-cli/main/install.sh | sh
+      displayName: "Install Databricks CLI v2"
+
+    - bash: |
+        echo "Logging into Azure using Service Principal..."
+        az login --service-principal \
+            -u "$(CLIENT_ID)" \
+            -p "$(CLIENT_SECRET)" \
+            --tenant "$(TENANT_ID)"
+
+        echo "Configuring Databricks CLI..."
+        mkdir -p ~/.databricks
+        cat > ~/.databricks/config <<EOF
+        [DEFAULT]
+        host = $(databricks_host)
+        auth_type = azure-cli
+        EOF
+      displayName: "Authenticate with Databricks"
+      env:
+        CLIENT_ID: $(CLIENT_ID)
+        CLIENT_SECRET: $(CLIENT_SECRET)
+        TENANT_ID: $(TENANT_ID)
+        databricks_host: $(databricks_host)
+
+    - bash: |
+        echo "Deploying Databricks notebooks to /workspace_folder (UAT)..."
+        WORKSPACE_PATH=${DATABRICKS_WORKSPACE_PATH:-/workspace_folder }
+
+        echo "Checking token health..."
+        databricks workspace list / || echo "WARNING: first call may retry"
+
+        echo "Deleting existing workspace path (if exists)..."
+        databricks workspace delete --recursive "$WORKSPACE_PATH" || echo "No existing path."
+
+        echo "Importing notebooks..."
+        databricks workspace import-dir Databricks "$WORKSPACE_PATH" --overwrite
+
+        echo "Notebook deployment completed."
+      displayName: "Deploy Databricks Notebooks"
+
+    - bash: |
+        set -e
+
+        echo "Getting AAD access token for Databricks..."
+        TOKEN=$(az account get-access-token \
+          --resource 2ff814a6-3304-4ab8-85cb-cd0e6f879c1d \
+          --query accessToken -o tsv)
+
+        echo "Resolving workspace directory object ID..."
+        WORKSPACE_PATH="${WORKSPACE_PATH:-/workspace_folder }"
+
+        OBJECT_ID=$(curl -s -X GET \
+          -H "Authorization: Bearer $TOKEN" \
+          "$(databricks_host)/api/2.0/workspace/get-status?path=$WORKSPACE_PATH" \
+          | jq -r '.object_id')
+
+        if [ "$OBJECT_ID" == "null" ] || [ -z "$OBJECT_ID" ]; then
+          echo " Failed to resolve object ID for $WORKSPACE_PATH"
+          exit 1
+        fi
+
+        echo "Workspace object ID: $OBJECT_ID"
+
+        echo "Granting CAN_READ permission to Dev group..."
+        curl -s -X PATCH \
+          -H "Authorization: Bearer $TOKEN" \
+          -H "Content-Type: application/json" \
+          -d '{
+            "access_control_list": [
+              {
+                "group_name": "Dev",
+                "permission_level": "CAN_READ"
+              }
+            ]
+          }' \
+          "$(databricks_host)/api/2.0/permissions/directories/$OBJECT_ID"
+
+        echo " Dev group access granted successfully."
+      displayName: "Grant Dev Group Read Access"
+      env:
+        databricks_host: $(databricks_host)
+        DATABRICKS_WORKSPACE_PATH: $(WORKSPACE_PATH)
+
+
+
+
+
+
+
+
+The script to merge the values to the arm template 
+
+
+import json
+import argparse
+import os
+import sys
+
+def load_json(file_path):
+    if not os.path.isfile(file_path):
+        print(f" File not found: {file_path}")
+        sys.exit(1)
+    with open(file_path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+def save_json(data, file_path):
+    with open(file_path, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+    print(f" Saved merged parameters to: {file_path}")
+
+def merge_values(params_json, values_json, add_new=True):
+    if "parameters" not in params_json:
+        raise ValueError("Invalid ARM parameters file: missing 'parameters' key")
+
+    for key, val in values_json.items():
+        if key in params_json["parameters"]:
+            old_val = params_json["parameters"][key].get("value")
+            params_json["parameters"][key]["value"] = val
+            print(f" Updated: {key} = {val} (was: {old_val})")
+        elif add_new:
+            params_json["parameters"][key] = {"value": val}
+            print(f" Added new parameter: {key} = {val}")
+    return params_json
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Merge values.json into ARMTemplateParametersForFactory.json")
+    parser.add_argument("--values", required=True, help="Path to environment values JSON file")
+    parser.add_argument("--params", required=True, help="Path to ARM template parameters JSON file")
+    parser.add_argument("--add-new", action="store_true", help="Add keys from values.json that do not exist in parameters file")
+    args = parser.parse_args()
+
+    values_data = load_json(args.values)
+    params_data = load_json(args.params)
+
+    merged_data = merge_values(params_data, values_data, add_new=args.add_new)
+    save_json(merged_data, args.params)
+
+
+
+
+
+
+Build validation step to check the PR 
+
+trigger: none
+
+pr:
+  branches:
+    include:
+      - uat
+
+pool:
+  vmImage: ubuntu-latest
+
+steps:
+- bash: |
+    echo " Validating PR source branch rules..."
+
+    SRC="$(System.PullRequest.SourceBranch)"
+    SRC="${SRC#refs/heads/}"
+
+    echo "Source Branch: $SRC"
+    echo ""
+
+    #  Blocked branches EXACT match
+    BLOCKED=("uat" "main")
+
+    for b in "${BLOCKED[@]}"; do
+      if [[ "$SRC" == "$b" ]]; then
+        echo " ERROR: Branch '$SRC' is blocked from merging into 'uat'."
+        exit 1
+      fi
+    done
+
+    #  Allowed patterns
+    ALLOWED_PATTERNS=("feature*" "hotfix*" "develop")
+
+    MATCHED=0
+    for pattern in "${ALLOWED_PATTERNS[@]}"; do
+      if [[ "$SRC" == $pattern ]]; then
+        MATCHED=1
+      fi
+    done
+
+    if [[ "$MATCHED" -eq 1 ]]; then
+      echo "Branch '$SRC' is allowed to merge into 'uat'."
+      exit 0
+    else
+      echo " ERROR: Branch '$SRC' does NOT match allowed patterns:"
+      printf "  - %s\n" "${ALLOWED_PATTERNS[@]}"
+      echo "Merge blocked."
+      exit 1
+    fi
+  displayName: " Validate Allowed / Blocked Branch Rules"
+
+
